@@ -73,3 +73,21 @@ export function classifyAuthError(text: string): 'cli' | 'api' | false {
   if (API_AUTH_PATTERNS.some(re => re.test(text))) return 'api';
   return false;
 }
+
+// ── Session-resume error classification ──
+
+const SESSION_NOT_FOUND_PATTERNS = [
+  /no conversation found with session id/i,
+  /session .*not found/i,
+  /conversation .*not found/i,
+];
+
+/**
+ * Detect "resume target no longer exists" errors. A persisted SDK session id
+ * goes stale when the underlying Claude Code conversation was pruned or never
+ * existed; query({ resume }) then fails with one of these messages. Callers
+ * drop the resume and restart with a fresh session.
+ */
+export function isSessionNotFoundError(text: string): boolean {
+  return SESSION_NOT_FOUND_PATTERNS.some(re => re.test(text));
+}

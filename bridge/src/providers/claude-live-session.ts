@@ -23,7 +23,7 @@ import type {
 import type { PendingPermissions } from '../permissions/gateway.js';
 import type { ClaudeSettingSource } from '../config.js';
 import type { PermissionTimeoutCallback } from './claude-sdk.js';
-import { buildSubprocessEnv, preparePromptWithImages, SAFE_PERMISSIONS } from './claude-shared.js';
+import { buildSubprocessEnv, preparePromptWithImages, SAFE_PERMISSIONS, isSessionNotFoundError } from './claude-shared.js';
 
 export interface ClaudeLiveSessionOptions {
   workingDirectory: string;
@@ -54,6 +54,11 @@ export class ClaudeLiveSession implements LiveSession {
   // Controls extracted from the query object
   private queryControls: QueryControls | null = null;
 
+  // Self-heal coordination: replay the current turn after a stale-resume restart
+  private lastPrompt: string | null = null;
+  private resumeRetried = false;
+  private generation = 0;
+
   constructor(private options: ClaudeLiveSessionOptions) {
     this.initQuery();
   }
@@ -61,12 +66,14 @@ export class ClaudeLiveSession implements LiveSession {
   private initQuery(): void {
     const { workingDirectory, sessionId, cliPath, settingSources, pendingPerms } = this.options;
     const self = this;
+    const myGen = ++this.generation;
 
     // AsyncGenerator that feeds user messages to the query
     async function* generatePrompt() {
       while (true) {
+        if (myGen !== self.generation) return; // superseded by a session restart
         const msg = await self.nextMessage();
-        if (msg === null) return; // session closed
+        if (msg === null) return; // session closed or restarted
         yield { type: 'user' as const, message: { role: 'user' as const, content: msg } };
       }
     }
@@ -173,6 +180,38 @@ export class ClaudeLiveSession implements LiveSession {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+
+      // Self-heal: a stale persisted SDK session id (the underlying Claude Code
+      // conversation no longer exists) makes resume fail. Drop the resume and
+      // restart the query once with a fresh session, then replay the current
+      // turn so the user gets a real reply instead of an empty status card.
+      // Mirrors CodexProvider's "resume failed → start new thread" fallback.
+      if (this.options.sessionId && !this.resumeRetried && isSessionNotFoundError(message)) {
+        this.resumeRetried = true;
+        this.options.sessionId = undefined;
+        this.adapter.reset();
+        console.warn(`[tlive:session] resume failed (${message}); restarting with new session`);
+        try {
+          const promptToReplay = this.lastPrompt;
+          // Retire the stale prompt generator (parked in nextMessage awaiting the
+          // next turn) so the replayed prompt reaches the NEW generator, not the dead one.
+          const staleQuery = this._query;
+          if (this.messageWaiter) { this.messageWaiter(null); this.messageWaiter = null; }
+          this.messageQueue = [];
+          try { (staleQuery as any)?.close?.(); } catch { /* ignore */ }
+
+          this.initQuery(); // re-creates _query + a fresh generator/consumer (bumps generation)
+          if (promptToReplay !== null && this.currentTurnController) {
+            this.pushMessage(promptToReplay); // queued → delivered to the new generator
+          }
+          return; // the new consumer owns this session's lifecycle now; skip teardown
+        } catch (restartErr) {
+          const m = restartErr instanceof Error ? restartErr.message : String(restartErr);
+          console.error(`[tlive:session] session restart failed: ${m}`);
+          // fall through to normal error teardown below
+        }
+      }
+
       console.error(`[tlive:session] query ended with error: ${message}`);
       this.adapter.reset();
       // Emit error to active turn if any
@@ -182,11 +221,13 @@ export class ClaudeLiveSession implements LiveSession {
           this.currentTurnController.close();
         } catch { /* controller may already be closed */ }
       }
-    } finally {
-      this._isAlive = false;
-      this._isTurnActive = false;
-      this.currentTurnController = null;
     }
+
+    // Teardown — runs on normal completion or non-recoverable error, but NOT on
+    // the self-heal restart path above (which returns early to keep the session alive).
+    this._isAlive = false;
+    this._isTurnActive = false;
+    this.currentTurnController = null;
   }
 
   startTurn(prompt: string, params?: TurnParams): StreamChatResult {
@@ -210,6 +251,7 @@ export class ClaudeLiveSession implements LiveSession {
 
     // Prepare prompt with images if needed
     const finalPrompt = preparePromptWithImages(prompt, params?.attachments);
+    this.lastPrompt = finalPrompt;
 
     const stream = new ReadableStream<CanonicalEvent>({
       start: (controller) => {
